@@ -26,7 +26,7 @@ reviewers:
 - [Proposal](#proposal)
   - [Volume API](#volume-api)
   - [Provider interface](#provider-interface)
-  - [Where the key is held](#where-the-key-is-held)
+  - [Where the KEK is held](#where-the-kek-is-held)
   - [Pools backed by another ironcore cluster](#pools-backed-by-another-ironcore-cluster)
 - [Alternatives considered](#alternatives-considered)
 - [Open Questions](#open-questions)
@@ -73,10 +73,13 @@ room for a second copy of the data, and leaves the compromised key opening the d
 
 ## Proposal
 
-`spec.encryption` becomes mutable, though encryption still cannot be enabled on an unencrypted `Volume`
-or disabled on an encrypted one. `status` gains the key reference the volume is actually encrypted with,
-which the volume provider sets once it has verified it. `status` also gains a condition reporting whether
-the two agree.
+Two keys are involved, and only one of them rotates. The rest of this document uses these two names.
+
+- **DEK**, the data encryption key. librbd creates it, keeps it inside the LUKS header at the front of the
+  RBD image, and encrypts the disk data with it. No ironcore component ever sees it, and a rotation never
+  touches it.
+- **KEK**, the key encryption key. 32 bytes supplied by the user, which unlock the DEK. The user puts it in
+  a `Secret`, and `spec.encryption` names that `Secret`. This is what rotates.
 
 ### Volume API
 
@@ -97,9 +100,9 @@ status:
     status: "True"
 ```
 
-To rotate, create a `Secret` holding the new key and point the `Volume` at it. The `Secret` has the same
-shape IEP-6 defined, with the key under `encryptionKey`. While the rotation runs, `status` still names
-the key that opens the volume:
+To rotate, create a `Secret` holding the new KEK and point the `Volume` at it. The `Secret` has the same
+shape IEP-6 defined, with the KEK under `encryptionKey`. While the rotation runs, `status` still names the
+KEK in effect:
 
 ```yaml
 spec:
@@ -110,16 +113,20 @@ status:
   state: Available                       # unchanged; the volume still works
   encryption:
     secretRef:
-      name: encryption-key-secret        # still the key in effect
+      name: encryption-key-secret        # still the KEK in effect
   conditions:
   - type: EncryptionKeyUpToDate
     status: "False"
     reason: RotationInProgress
 ```
 
-When it completes, `status.encryption` names the new `Secret` and the condition returns to `True`. The
-user then deletes the old `Secret`, removing the last stored copy of the retired key. The outgoing
-`Secret` must exist until then, because the provider needs its key to install the replacement.
+The provider sets `status.encryption` once it has verified the new KEK opens the volume, and the condition
+returns to `True`. The user then deletes the old `Secret`, removing the last stored copy of the retired
+KEK. The outgoing `Secret` must exist until then, because the provider needs the outgoing KEK to install
+the replacement.
+
+The KEK reference is the only part of `spec.encryption` that may change. Encryption cannot be enabled on
+an unencrypted `Volume`, or disabled on an encrypted one.
 
 ```mermaid
 sequenceDiagram
@@ -129,7 +136,7 @@ sequenceDiagram
     participant SP as volume provider
     participant V as volume
 
-    T->>API: create Secret with the new key
+    T->>API: create Secret with the new KEK
     T->>API: point spec.encryption at it
 
     API-->>VP: reconcile triggered
@@ -138,10 +145,10 @@ sequenceDiagram
     Note over VP: read both Secrets
     VP->>SP: RotateVolumeEncryptionKey(current, desired)
 
-    SP->>V: install the new key beside the old
-    Note over V: both keys open the volume
-    SP->>V: read back, confirm the new key opens it
-    SP->>V: retire the old key
+    SP->>V: install the new KEK beside the old
+    Note over V: both KEKs open the volume
+    SP->>V: read back, confirm the new KEK opens it
+    SP->>V: retire the old KEK
 
     VP->>SP: ListVolumes (periodic relist)
     SP-->>VP: encryption.key_ref = the new reference
@@ -155,15 +162,15 @@ sequenceDiagram
 writes back what the provider reports.
 
 [`machinepoollet`](https://github.com/ironcore-dev/ironcore/blob/288a2b0950a30b0a8e4d3a1574628428bdd16d49/poollet/machinepoollet/controllers/machine_controller_volume.go) changes in two ways. It
-resolves the attach key from `status.encryption` rather than `spec.encryption`, so an attach during a
-rotation gets the key that currently opens the volume. And it treats an encryption change as an in-place
+resolves the attach KEK from `status.encryption` rather than `spec.encryption`, so an attach during a
+rotation gets the KEK currently in effect. And it treats an encryption change as an in-place
 volume update. Today [only a size difference qualifies for one](https://github.com/ironcore-dev/ironcore/blob/288a2b0950a30b0a8e4d3a1574628428bdd16d49/poollet/machinepoollet/controllers/machine_controller_volume.go#L358-L375)
 and everything else detaches the disk, so without that second change a rotation detaches the volume from a
 running machine. The source already carries a `// TODO: Add support for credential rotation` there.
 
 ### Provider interface
 
-The provider is given both keys and reports which one is in effect. It never returns key material, so it
+The provider is given both KEKs and reports which one is in effect. It never returns a KEK, so it
 reports an identifier instead. `volumepoollet` supplies that identifier, and the provider treats it as
 opaque. The call returns once the provider has accepted the request rather than when the rotation has
 finished, so the reported identifier is the only completion signal.
@@ -180,20 +187,24 @@ finished, so the reported identifier is the only completion signal.
  // VolumeSpec.encryption, already carried by CreateVolume
  message EncryptionSpec {
    map<string, bytes> secret_data = 1;
-+  // key_ref identifies the key this material was resolved from. Opaque to the
-+  // provider, which stores it and reports it back in VolumeStatus. It is
-+  // carried unchanged rather than re-derived, so that it names the same key in
-+  // every cluster the volume is brokered into.
-+  string key_ref = 2;
++  // key_ref identifies the KEK held in secret_data. Opaque to the provider,
++  // which stores it and reports it back in VolumeStatus. Brokers pass it
++  // through unchanged.
++  KeyRef key_ref = 2;
  }
 
++message KeyRef {
++  // the Secret named by spec.encryption.secretRef
++  string secret_name = 1;
++}
++
 +message RotateVolumeEncryptionKeyRequest {
 +  string volume_id = 1;
 +  // A provider MUST NOT retire current until it has verified desired against the
 +  // persisted volume, and MUST NOT report a key_ref it has not verified.
-+  // The call is idempotent: at every point at least one of the two keys opens
++  // The call is idempotent: at every point at least one of the two KEKs opens
 +  // the volume, and repeating it continues the same rotation. If current is not
-+  // the key the provider has in effect, it fails the call rather than guessing.
++  // the KEK the provider has in effect, it fails the call.
 +  EncryptionSpec current = 2;
 +  EncryptionSpec desired = 3;
 +}
@@ -201,7 +212,7 @@ finished, so the reported identifier is the only completion signal.
 +message RotateVolumeEncryptionKeyResponse {}
 +
 +message EncryptionStatus {
-+  string key_ref = 1;
++  KeyRef key_ref = 1;
 +}
 +
  // Volume.status, reported by ListVolumes
@@ -214,13 +225,13 @@ finished, so the reported identifier is the only completion signal.
 ```
 
 A provider that does not implement rotation returns `UNIMPLEMENTED`, which surfaces on the condition.
-Machine providers need no interface change. libvirt-provider must apply the new key on a volume update;
-today it stores the key without applying it.
+Machine providers need no interface change. libvirt-provider must apply the new KEK on a volume update;
+today it stores the KEK without applying it.
 
-A machine whose volume is rotating is unaffected. It holds the key that actually encrypts the data, which
-a rotation does not change. An attach during a rotation uses the outgoing key, which stays installed until
+A machine whose volume is rotating is unaffected. It holds the DEK, which
+a rotation does not change. An attach during a rotation uses the outgoing KEK, which stays installed until
 the rotation completes. The one exception is an attach that lands between the provider retiring the
-outgoing key and the new `status` reaching the API server. It fails, is retried, and succeeds. The user
+outgoing KEK and the new `status` reaching the API server. It fails, is retried, and succeeds. The user
 sees a slower attach, not a failed one.
 
 ### Pools backed by another ironcore cluster
@@ -228,12 +239,12 @@ sees a slower attach, not a failed one.
 [`volumebroker` and `machinebroker`](https://github.com/ironcore-dev/ironcore/tree/288a2b0950a30b0a8e4d3a1574628428bdd16d49/broker)
 serve a pool by brokering the volume into a second ironcore cluster, where a second poollet and a real
 provider handle it. A broker never sees the `Volume` object. It receives IRI calls, and the
-`EncryptionSpec` in those calls carries the key bytes, not the name of the `Secret` the first cluster read
+`EncryptionSpec` in those calls carries the KEK bytes, not the name of the `Secret` the first cluster read
 them from. So the broker stores those bytes in a `Secret` of its own, under a generated name, and points
-the brokered `Volume` at that. The two clusters hold the same key under two different names.
+the brokered `Volume` at that. The two clusters hold the same KEK under two different names.
 
 Two components change here, and IRI does not. `volumebroker` implements `RotateVolumeEncryptionKey`: it
-writes the incoming key to a second `Secret`, repoints the brokered `Volume` at it, and the second cluster
+writes the incoming KEK to a second `Secret`, repoints the brokered `Volume` at it, and the second cluster
 then runs the rotation described above against its own provider. It deletes the outgoing `Secret` once
 that completes, because the user cannot reach it. `machinebroker` sets `status.encryption` on the
 `Volume`s it creates, which `machinepoollet` now reads in place of `spec.encryption`.
@@ -247,7 +258,7 @@ sequenceDiagram
     participant SP as volume provider
 
     VP1->>B: RotateVolumeEncryptionKey(current, desired)
-    B->>API2: create Secret with the incoming key
+    B->>API2: create Secret with the incoming KEK
     B->>API2: point spec.encryption at it
     Note over B,API2: key_ref crosses unchanged
 
@@ -283,8 +294,9 @@ status:
 
 This still needs the same mutable `spec.encryption` and the same IRI method, because something has to
 point the `Volume` at the new `Secret` once the rotation succeeds. What it replaces is
-`status.encryption`: progress lives on the rotation object instead. So the `Volume` can only answer which key it is on while
-that object is kept, and a controller ends up writing to `spec` rather than to `status`.
+`status.encryption`: progress lives on the rotation object instead. So the `Volume` can only answer which
+KEK it is on while that object is kept, and a controller ends up writing to `spec` rather than to
+`status`.
 
 Both can work. This proposal picks the declarative one, which fits the style of the rest of the ironcore
 API.
@@ -294,12 +306,12 @@ API.
 **Should encryption be fixed for snapshot-restored volumes and for the CSI driver, and should that happen
 here or separately?** Neither path works today, and this proposal changes neither.
 
-- A `Volume` restored from an encrypted snapshot inherits the source volume's key and is rejected if it
-  sets `spec.encryption`. The attach path reads the key from `spec.encryption`
+- A `Volume` restored from an encrypted snapshot inherits the source volume's KEK and is rejected if it
+  sets `spec.encryption`. The attach path reads the KEK from `spec.encryption`
   ([`machine_controller_volume.go#L185-L226`](https://github.com/ironcore-dev/ironcore/blob/288a2b0950a30b0a8e4d3a1574628428bdd16d49/poollet/machinepoollet/controllers/machine_controller_volume.go#L185)),
-  so such a volume is attached with no key at all.
+  so such a volume is attached with no KEK at all.
 - `ironcore-csi-driver` has no encryption support; every `PersistentVolume` it provisions is plaintext.
 
-Fixing either one means giving it a key reference of its own. A restored volume needs one because
+Fixing either one means giving it a KEK reference of its own. A restored volume needs one because
 inheritance leaves it nothing to point at. The CSI driver needs one because it cannot create the user's
-key material itself. Both are adjacent to this proposal without being part of it.
+KEK itself. Both are adjacent to this proposal without being part of it.
