@@ -26,7 +26,6 @@ reviewers:
 - [Proposal](#proposal)
   - [Volume API](#volume-api)
   - [Provider interface](#provider-interface)
-  - [Where the KEK is held](#where-the-kek-is-held)
   - [Pools backed by another ironcore cluster](#pools-backed-by-another-ironcore-cluster)
 - [Alternatives considered](#alternatives-considered)
 - [Open Questions](#open-questions)
@@ -214,8 +213,8 @@ These are the changes the API change forces on IRI, the interface between the po
 ### Pools backed by another ironcore cluster
 
 A `VolumePool` can be backed by a second ironcore cluster instead of by storage hardware.
-[`volumebroker` and `machinebroker`](https://github.com/ironcore-dev/ironcore/tree/288a2b0950a30b0a8e4d3a1574628428bdd16d49/broker)
-do that. Each is a sidecar in the client cluster that proxies the provider interface into the second cluster.
+[`volumebroker`](https://github.com/ironcore-dev/ironcore/tree/288a2b0950a30b0a8e4d3a1574628428bdd16d49/broker/volumebroker)
+does that. It is a sidecar in the client cluster that proxies the provider interface into the second cluster.
 
 Because a broker is a proxy, the same IRI method defined above will be used for broker key rotation. The
 rotation just happens twice, once in each cluster.
