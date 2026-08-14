@@ -276,15 +276,9 @@ A rotation resource and a mutable `spec.encryption` can both work. This proposal
 
 ## Open Questions
 
-**Should encryption be fixed for snapshot-restored volumes and for the CSI driver, and should
-the fix happen here or separately?** Neither path works today, and this proposal changes neither.
+**What is the current state and plan for volume encryption on snapshots and through the CSI driver, and
+should this proposal take them into account?**
 
-- A `Volume` restored from an encrypted snapshot inherits the source volume's KEK and is rejected if the
-  restored `Volume` sets `spec.encryption`. The attach path reads the KEK from `spec.encryption`
-  ([`machine_controller_volume.go#L185-L226`](https://github.com/ironcore-dev/ironcore/blob/288a2b0950a30b0a8e4d3a1574628428bdd16d49/poollet/machinepoollet/controllers/machine_controller_volume.go#L185)),
-  so such a volume is attached with no KEK at all.
-- `ironcore-csi-driver` has no encryption support; every `PersistentVolume` it provisions is plaintext.
-
-Fixing either path means giving the volume a KEK reference of its own. A restored volume needs a KEK reference
-because inheritance leaves the volume nothing to point at. The CSI driver needs a KEK reference because it
-cannot create the user's KEK itself. Both fixes are adjacent to this proposal without being part of it.
+- A `Volume` restored from an encrypted snapshot has no `spec.encryption` of its own, and uses the KEK of
+  the volume the snapshot came from.
+- `ironcore-csi-driver` has no encryption support.

@@ -80,7 +80,7 @@ Three keys are involved. The rest of this document uses these three names.
 - **KEK**, the key encryption key, which unlocks the DEK. With `secretRef` the user supplies it in a `Secret`
   under `encryptionKey`. With a KMS key `volumepoollet` generates it.
 - **KMS key**, the user's own key inside an external KMS, never stored in the ironcore API server. It
-  encrypts the KEK.
+  encrypts and decrypts the KEK.
 
 ### Volume API
 
@@ -116,24 +116,15 @@ status:
     status: "True"
 ```
 
-Everything under `encryption` is an opaque key reference, as the
-[key rotation proposal](24-volume-encryption-key-rotation.md) already has it. ironcore resolves the reference
-against a `Secret`, as it does today, or against a KMS plugin, and compares two references for equality.
+`kmsKeyID` is an opaque string that only the KMS interprets. ironcore compares two references for equality and
+never looks inside one.
 
-Moving an already encrypted volume onto a KMS key is a key rotation, and the key rotation proposal covers it
-with nothing added. `volumepoollet` resolves the outgoing reference, gets the incoming KEK from the plugin,
-and the volume provider installs a new LUKS keyslot without learning that the source changed.
+An existing volume encrypted with a `Secret` can be moved to a KMS key. ironcore handles that as an ordinary
+key rotation, which the [key rotation proposal](24-volume-encryption-key-rotation.md) describes.
 
-Rotating the KMS key is a different operation, and it never touches the volume. The encrypted KEK is decrypted
-under the outgoing KMS key and encrypted under the incoming one, with no provider call and no keyslot change.
-
-With a KMS key the user no longer holds the KEK at all, and the copy in the API server becomes ciphertext.
-Every other component that handles it is unchanged: `volumepoollet` for the duration of a call, the volume
-provider for the life of the volume, `machinepoollet` on each attach, and the hypervisor for as long as the
-volume is attached.
-
-The two rotations are not interchangeable. A leaked KEK still opens the volume, because rotating the KMS key
-leaves the keyslot that accepts that KEK unchanged. Only rotating the KEK retires it.
+Some KMS services never return a key, and only encrypt or decrypt a payload. So the KMS encrypts the KEK and
+ironcore stores only that. An encrypted KEK cannot open a volume if it leaks. Rotating the KMS key
+re-encrypts it, with no provider involved.
 
 ### KMS plugin
 
@@ -142,11 +133,11 @@ A third-party KMS can provide two kinds of API: a **key-retrieval** API, which r
 support both, Vault among them, but some are key-wrapping only, such as AWS KMS or a hardware security
 module.
 
-The plugin takes a key reference and encrypts or decrypts a payload, following the
+The plugin interface takes the key-wrapping shape. Its concrete form comes from the
 [Kubernetes KMS v2 provider contract](https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/kms/apis/v2/api.proto):
 
 ```proto
-// kms/v1alpha1 — versioned like IRI, since plugins are implemented out of tree
+// kms/v1alpha1
 service KeyManagementService {
   rpc Encrypt(EncryptRequest) returns (EncryptResponse) {};
   rpc Decrypt(DecryptRequest) returns (DecryptResponse) {};
@@ -182,9 +173,6 @@ This plugin interface should cover all KMS services. If a KMS service can only r
 can expose `Decrypt` by fetching that key and decrypting the payload itself. If the plugin returned the key
 instead, then it would be impossible to cover a key-wrapping KMS.
 
-So with a KMS key, ironcore generates the KEK, has a plugin encrypt it once, and stores only the encrypted
-KEK. The user supplies the KMS key rather than the KEK.
-
 ### Getting the KEK to a provider
 
 librbd takes the KEK as a parameter:
@@ -202,7 +190,7 @@ There is no key id and no callback, so the plaintext KEK has to be present in th
 image. That is ceph-provider when it writes the LUKS header, and QEMU's librbd on every attach. So a provider
 cannot be handed the encrypted KEK in place of the KEK.
 
-The encrypted KEK therefore travels, and each poollet hands the provider it calls a plaintext KEK:
+So a poollet decrypts the KEK and hands the plaintext to the provider it calls:
 
 ```mermaid
 sequenceDiagram
@@ -320,15 +308,21 @@ A volume provider stores `key_ref` and reports it back, as the key rotation prop
 
 ## Alternatives considered
 
+**A key-retrieval plugin interface.** The plugin returns the key instead of encrypting a payload. The KMS then
+takes the place of the `Secret`, and nothing stores an encrypted KEK. That is simpler. Two reasons rule it
+out. A key-retrieval plugin cannot serve a KMS that only wraps keys, so those services would be out of scope.
+A key-retrieval plugin also takes the user's key out of the KMS. ironcore does not store that key, but it has
+direct access to it. That makes ironcore subject to higher security requirements and audit.
+
 **Encryption at rest on the ironcore API server.** A Kubernetes apiserver encrypts stored resources through
 [`EncryptionConfiguration`](https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/), using the same
-KMS v2 plugin contract this proposal follows. It protects etcd and it is worth doing, but it is not bring your
+KMS v2 plugin contract this proposal follows. That protects etcd and is worth doing. But it is not bring your
 own key. The key is the operator's, one per apiserver rather than one per `Volume`, so a user cannot name a
-key of their own. And the apiserver decrypts on read, so anything with RBAC to read the `Secret` still gets
+key of their own. The apiserver also decrypts on read, so anything with RBAC to read the `Secret` still gets
 the KEK in plaintext.
 
 **A controller that copies the KEK out of the KMS into a `Secret`.** The
 [External Secrets Operator](https://github.com/external-secrets/external-secrets) does this today, and it
-needs no ironcore change at all. Rejected for two reasons. The KEK comes to rest in the API server, which
-is what this proposal removes. And when the controller refreshes that `Secret` in place, `spec.encryption`
-does not change while the KEK behind it does, so ironcore cannot tell that the KEK was replaced.
+needs no ironcore change at all. Two things rule it out. The KEK comes to rest in the API server, which is
+what this proposal removes. And the controller may refresh that `Secret` in place. `spec.encryption` does not
+change then, but the KEK behind it does, so ironcore cannot tell that the KEK was replaced.
