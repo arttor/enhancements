@@ -1,21 +1,23 @@
 ---
 title: Volume Encryption Key Rotation
 
-iep-number: TBD
+iep-number: 24
 
 creation-date: 2026-08-14
 
 status: implementable
 
 authors:
-- "@TBD"
+- "@arttor"
+- "@Greenpepper15"
 
 reviewers:
-- "@TBD"
+- "@gonzolino"
+- "@SamiraBriongos"
 
 ---
 
-# IEP-TBD: Volume Encryption Key Rotation
+# IEP-24: Volume Encryption Key Rotation
 
 ## Table of Contents
 
@@ -25,24 +27,27 @@ reviewers:
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
   - [Volume API](#volume-api)
+  - [Reconciliation](#reconciliation)
+  - [Machines](#machines)
   - [Provider interface](#provider-interface)
   - [Pools backed by another ironcore cluster](#pools-backed-by-another-ironcore-cluster)
+  - [Dependency on Ceph](#dependency-on-ceph)
 - [Alternatives considered](#alternatives-considered)
 - [Open Questions](#open-questions)
 
 ## Summary
 
-[IEP-6](06-storage-encryption.md) added volume encryption with a user-supplied key, and left rotation out of
-scope. That key is fixed for the life of the volume.
+[IEP-6](06-storage-encryption.md) added volume encryption with a user-supplied passphrase, and left rotation
+out of scope. That passphrase is fixed for the life of the volume.
 
-This proposal makes `spec.encryption` mutable and reports in `status` the key reference currently in effect.
-Rotating is pointing `spec.encryption` at a new `Secret`. `volumepoollet` compares `spec.encryption` with
-`status.encryption`, and triggers the rotation in the volume provider.
+This proposal makes `spec.encryption` mutable and reports in `status` the passphrase reference currently in
+effect. Rotating is pointing `spec.encryption` at a new `Secret`. `volumepoollet` compares `spec.encryption`
+with the reference the volume provider reports, and triggers the rotation in the provider.
 
 ## Motivation
 
-**Key compromise.** A volume's encryption key can leak. It is stored in the API server and copied to
-every host that runs the workload, so there is more than one way for the key to leak. Audits have a
+**Key compromise.** A volume's passphrase can leak. It is stored in the API server and copied to
+every host that runs the workload, so there is more than one way for it to leak. Audits have a
 control for key compromise. [BSI C5](https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Informationen-und-Empfehlungen/Empfehlungen-nach-Angriffszielen/Cloud-Computing/Kriterienkatalog-C5/kriterienkatalog-c5_node.html),
 the criteria catalogue German public-sector cloud use is assessed against, calls that control CRY-13,
 "Handling of Compromised Keys". Other regimes have equivalents.
@@ -53,34 +58,35 @@ the criteria catalogue German public-sector cloud use is assessed against, calls
 **Key lifecycle management.** C5 also asks for detailed records of each key from creation to destruction,
 including any status changes (CRY-17.02B). Today no such record is accessible through the ironcore API.
 
-**Why this needs an API change.** Replacing a key today means replacing the volume. `spec.encryption` is
-immutable, so the only route is to create a second `Volume` with the new key, copy the data across, and
-delete the original. That takes the workload down for as long as the copy runs, needs room for a second copy
-of the data, and leaves the compromised key opening the data until the original `Volume` is gone.
+**Why this needs an API change.** Replacing a passphrase today means replacing the volume. `spec.encryption`
+is immutable, so the only route is to create a second `Volume` with the new passphrase, copy the data across,
+and delete the original. That takes the workload down for as long as the copy runs, needs room for a second
+copy of the data, and leaves the compromised passphrase opening the data until the original `Volume` is gone.
 
 ### Goals
 
-- Replace a `Volume`'s encryption key while the `Volume` stays attached and its workload keeps running.
-- Make the previous key unusable on the `Volume`, once the replacement is proven to work.
+- Replace a `Volume`'s passphrase while the `Volume` stays attached and its workload keeps running.
+- Make the previous passphrase unusable on the `Volume`, once the replacement is proven to work.
 - Make a rotation observable on the `Volume`: what was asked for, and what is actually in effect.
-- Keep the key user-supplied.
+- Keep the passphrase user-supplied.
 
 ### Non-Goals
 
-- Rotating the key of a `VolumeSnapshot`.
+- Rotating the passphrase of a `VolumeSnapshot`.
 - Key sources other than a Kubernetes `Secret`. A follow-up IEP proposes KMS-backed sources.
-- Re-encrypting volume data, or cryptographic erasure.
+- Re-encrypting volume data, or cryptographic erasure. The DEK never changes, so a leaked DEK, or a retired
+  passphrase together with an old copy of the LUKS header, still opens the data.
 - Owning a rotation schedule or policy.
 
 ## Proposal
 
 Two keys are involved, and only one of them rotates. The rest of this document uses these two names.
 
-- **DEK**, the data encryption key. librbd creates it, keeps it inside the LUKS header at the front of the
-  RBD image, and encrypts the disk data with it. No ironcore component ever sees the DEK, and a rotation
-  never touches it.
-- **KEK**, the key encryption key. 32 bytes supplied by the user, which unlock the DEK. The user puts the KEK in
-  a `Secret`, and `spec.encryption` names that `Secret`. The KEK is what rotates.
+- **DEK**, the data encryption key. librbd creates it, keeps it in the LUKS header at the front of the
+  RBD image, and encrypts the disk data with it. The DEK never leaves librbd: ceph-provider, volumepoollet
+  and machinepoollet never handle it. A rotation never touches it.
+- **Passphrase**, supplied by the user, which unlocks the DEK through a LUKS keyslot. The user puts the
+  passphrase in a `Secret`, and `spec.encryption` names that `Secret`. The passphrase is what rotates.
 
 ### Volume API
 
@@ -101,9 +107,9 @@ status:
     status: "True"
 ```
 
-To rotate, create a `Secret` holding the new KEK and point the `Volume` at that `Secret`. The new `Secret` has
-the same shape IEP-6 defined, with the KEK under `encryptionKey`. While the rotation runs, `status` still
-names the KEK in effect:
+To rotate, create a `Secret` holding the new passphrase and point the `Volume` at that `Secret`. The new
+`Secret` has the same shape IEP-6 defined, with the passphrase under `encryptionKey`. While the rotation
+runs, `status` still names the passphrase in effect:
 
 ```yaml
 spec:
@@ -114,20 +120,34 @@ status:
   state: Available                       # unchanged; the volume still works
   encryption:
     secretRef:
-      name: encryption-key-secret        # still the KEK in effect
+      name: encryption-key-secret        # still the passphrase in effect
   conditions:
   - type: EncryptionKeyUpToDate
     status: "False"
     reason: RotationInProgress
 ```
 
-The provider sets `status.encryption` once it has verified the new KEK opens the volume, and the condition
-returns to `True`. The user then deletes the old `Secret`, removing the last stored copy of the retired KEK.
-The old `Secret` must exist until the rotation completes, because the provider needs the old KEK to install
-the new KEK.
+`status.encryption` changes once the provider has verified that the new passphrase opens the volume, and
+the condition returns to `True`. The user then deletes the old `Secret`, removing the last stored copy of the
+retired passphrase. The old `Secret` must exist until the rotation completes, because the provider needs the
+old passphrase to install the new one.
 
-The KEK reference is the only part of `spec.encryption` that may change. Encryption cannot be enabled on an
-unencrypted `Volume`, or disabled on an encrypted `Volume`.
+If a rotation fails, the condition stays `False` with reason `RotationFailed` and a message, and the volume
+keeps working with the old passphrase.
+
+The `Secret` reference is the only part of `spec.encryption` that may change. Encryption cannot be enabled on
+an unencrypted `Volume`, or disabled on an encrypted `Volume`.
+
+### Reconciliation
+
+The provider is the source of truth for which passphrase is in effect. It stores the `Secret` reference with
+the volume and reports it in `ListVolumes`.
+
+`volumepoollet` never reads `status.encryption` to decide anything. It compares `spec.encryption` with the
+reference the provider reports, the same way a resize compares `spec.resources` with what the provider reports.
+It writes `status.encryption` from that report. A lost status write therefore heals on the next relist.
+If the provider reports no reference, as for volumes created before this IEP, `volumepoollet` treats the
+`Secret` in `spec.encryption` as the one in effect.
 
 ```mermaid
 sequenceDiagram
@@ -137,19 +157,20 @@ sequenceDiagram
     participant SP as volume provider
     participant V as volume
 
-    T->>API: create Secret with the new KEK
+    T->>API: create Secret with the new passphrase
     T->>API: point spec.encryption at the new Secret
 
     API-->>VP: reconcile triggered
-    Note over VP: spec.encryption != status.encryption
+    Note over VP: spec.encryption != reference reported by the provider
     VP->>API: set EncryptionKeyUpToDate False
-    Note over VP: resolve both Secrets to KEKs
+    Note over VP: resolve both Secrets to passphrases
     VP->>SP: RotateVolumeEncryptionKey(current, desired)
 
-    SP->>V: install the new KEK beside the old
-    Note over V: both KEKs open the volume
-    SP->>V: read back, confirm the new KEK opens it
-    SP->>V: retire the old KEK
+    SP->>V: install the new passphrase beside the old
+    Note over V: both passphrases open the volume
+    SP->>V: confirm the new passphrase opens it
+    SP->>V: retire the old passphrase
+    Note over SP: store the new reference
 
     VP->>SP: ListVolumes (periodic relist)
     SP-->>VP: encryption.key_ref = the new reference
@@ -158,14 +179,24 @@ sequenceDiagram
     T->>API: delete the old Secret
 ```
 
-`volumepoollet` drives the rotation. When `spec.encryption` and `status.encryption` differ, `volumepoollet`
-resolves both `Secret`s, sends both KEKs to the provider, and writes back what the provider reports.
+Checking a passphrase is expensive, so the provider does not check it on every reconcile. It compares
+references, and checks passphrases only during a rotation.
 
-`machinepoollet` changes in two ways. It resolves the attach KEK from `status.encryption` rather than
-`spec.encryption`, so an attach during a rotation gets the KEK currently in effect. And it treats a KEK change
-as an in-place volume update, the way a resize is handled today.
+The provider follows the add, verify, remove order of
+[`cryptsetup luksChangeKey`](https://man7.org/linux/man-pages/man8/cryptsetup-luksChangeKey.8.html), so
+that at every step at least one known passphrase opens the volume. It verifies the new passphrase without
+disturbing a machine that has the volume attached, and a failed rotation must leave the LUKS header usable.
+`RotateVolumeEncryptionKey` must be idempotent: a call can repeat after a crash, or arrive twice for the same
+rotation.
 
-A machine whose volume is rotating is unaffected. The machine holds the DEK, which a rotation does not change.
+### Machines
+
+`machinepoollet` changes in two ways. It resolves the attach passphrase from `status.encryption` rather than
+`spec.encryption`, so an attach during a rotation gets the passphrase currently in effect. And it treats a
+passphrase change as an in-place volume update, the way a resize is handled today.
+
+A running machine is not affected by a rotation. It loaded the DEK when it attached the volume, and a rotation
+does not change the DEK.
 
 ### Provider interface
 
@@ -198,7 +229,7 @@ These are the changes the API change forces on IRI, the interface between the po
 +}
 +
 +message EncryptionStatus {
-+  // the KEK the provider has installed and verified, reported by ListVolumes
++  // the passphrase reference the provider has installed and verified, reported by ListVolumes
 +  KeyRef key_ref = 1;
 +}
 +
@@ -217,7 +248,8 @@ A `VolumePool` can be backed by a second ironcore cluster instead of by storage 
 does that. It is a sidecar in the client cluster that proxies the provider interface into the second cluster.
 
 Because a broker is a proxy, the same IRI method defined above will be used for broker key rotation. The
-rotation just happens twice, once in each cluster.
+`Volume` resource is updated in both clusters, but the LUKS header changes only once, in the provider of the
+second cluster.
 
 ```mermaid
 sequenceDiagram
@@ -228,15 +260,15 @@ sequenceDiagram
     participant SP as volume provider
 
     VP1->>B: RotateVolumeEncryptionKey(current, desired)
-    B->>API2: create Secret with the new KEK
+    B->>API2: create Secret with the new passphrase
     B->>API2: point spec.encryption at the new Secret
     Note over B,API2: key_ref crosses unchanged
 
     API2-->>VP2: reconcile triggered
-    Note over VP2: spec.encryption != status.encryption
-    Note over VP2: resolve both Secrets to KEKs
+    Note over VP2: spec.encryption != reference reported by the provider
+    Note over VP2: resolve both Secrets to passphrases
     VP2->>SP: RotateVolumeEncryptionKey(current, desired)
-    Note over SP: installs, verifies, retires
+    Note over SP: the only change to the LUKS header
     VP2->>API2: set status.encryption, condition True
 
     VP1->>B: ListVolumes (periodic relist)
@@ -245,6 +277,11 @@ sequenceDiagram
     B->>API2: delete the old Secret
     B-->>VP1: encryption.key_ref = the new reference
 ```
+
+### Dependency on Ceph
+
+librbd currently has no way to add or remove a LUKS keyslot. Rotation on Ceph depends on that being added to
+librbd, which is planned work upstream.
 
 ## Alternatives considered
 
@@ -268,17 +305,22 @@ status:
 
 A rotation resource still needs the same mutable `spec.encryption` and the same IRI method, because something
 has to point the `Volume` at the new `Secret` once the rotation succeeds. What a rotation resource replaces is
-`status.encryption`: progress lives on the rotation object instead. So the `Volume` can only answer which KEK
-it is on while that object is kept, and a controller ends up writing to `spec` rather than to `status`.
+`status.encryption`: progress lives on the rotation object instead. So the `Volume` can only answer which
+passphrase it is on while that object is kept, and a controller ends up writing to `spec` rather than to `status`.
 
 A rotation resource and a mutable `spec.encryption` can both work. This proposal picks the mutable
 `spec.encryption`, which fits the style of the rest of the ironcore API.
+
+**A user key wrapping the passphrase.** A key the user owns wraps the passphrase, and rotating the user key
+only re-wraps it, without touching the LUKS header or the storage backend. That decouples user-key rotation
+from the Ceph dependency above. It needs a migration of existing volumes and does not remove the need to
+rotate the passphrase, which a compromised host leaks. It is left to the KMS follow-up IEP.
 
 ## Open Questions
 
 **What is the current state and plan for volume encryption on snapshots and through the CSI driver, and
 should this proposal take them into account?**
 
-- A `Volume` restored from an encrypted snapshot has no `spec.encryption` of its own, and uses the KEK of
-  the volume the snapshot came from.
+- A `Volume` restored from an encrypted snapshot has no `spec.encryption` of its own, and uses the passphrase
+  of the volume the snapshot came from.
 - `ironcore-csi-driver` has no encryption support.
