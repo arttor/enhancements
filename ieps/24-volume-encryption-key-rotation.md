@@ -191,12 +191,22 @@ rotation.
 
 ### Machines
 
-`machinepoollet` changes in two ways. It resolves the attach passphrase from `status.encryption` rather than
-`spec.encryption`, so an attach during a rotation gets the passphrase currently in effect. And it treats a
-passphrase change as an in-place volume update, the way a resize is handled today.
+`machinepoollet` needs two changes.
 
-A running machine is not affected by a rotation. It loaded the DEK when it attached the volume, and a rotation
-does not change the DEK.
+First, `machinepoollet` reads the passphrase for an attach from `status.encryption` instead of
+`spec.encryption`. During a rotation, `spec.encryption` already names the new passphrase, but the volume can
+still only be opened with the old one. `status.encryption` names the passphrase that opens the volume right now.
+Some volumes have no `status.encryption`, for example volumes created before this IEP. For those volumes,
+`machinepoollet` reads the passphrase from `spec.encryption`, as it does today.
+
+Second, when `status.encryption` changes, `machinepoollet` sends the new passphrase to the machine runtime with
+`UpdateVolume`. The volume stays attached to the machine. The machine runtime stores the new passphrase, so that
+the next start of the machine uses it. The machine runtime then returns the new passphrase in `ListMachines`.
+This tells `machinepoollet` that the update is done, so it does not send it again.
+
+A running machine keeps working during a rotation. The machine loaded the DEK when the volume was attached, and
+a rotation does not change the DEK.
+
 
 ### Provider interface
 
@@ -243,13 +253,16 @@ These are the changes the API change forces on IRI, the interface between the po
 
 ### Pools backed by another ironcore cluster
 
-A `VolumePool` can be backed by a second ironcore cluster instead of by storage hardware.
-[`volumebroker`](https://github.com/ironcore-dev/ironcore/tree/288a2b0950a30b0a8e4d3a1574628428bdd16d49/broker/volumebroker)
-does that. It is a sidecar in the client cluster that proxies the provider interface into the second cluster.
+A `VolumePool` can be backed by a second ironcore cluster instead of by storage hardware. A `MachinePool` can be
+backed by a second ironcore cluster in the same way. In both cases a broker runs as a sidecar in the first
+cluster. The broker receives the IRI calls and creates the matching objects in the second cluster. The two cases
+are independent: the volumes and the machines can be in different clusters.
 
-Because a broker is a proxy, the same IRI method defined above will be used for broker key rotation. The
-`Volume` resource is updated in both clusters, but the LUKS header changes only once, in the provider of the
-second cluster.
+**Volume pools.**
+[`volumebroker`](https://github.com/ironcore-dev/brokers/tree/33c67dbe0f3553551f95d9c2e8e4e1483bbcc9a2/volumebroker)
+is the broker for volume pools. It uses the same IRI method defined above for key rotation. The `Volume`
+resource is updated in both clusters, but the LUKS header changes only once, in the provider of the second
+cluster.
 
 ```mermaid
 sequenceDiagram
@@ -277,6 +290,15 @@ sequenceDiagram
     B->>API2: delete the old Secret
     B-->>VP1: encryption.key_ref = the new reference
 ```
+
+**Machine pools.**
+[`machinebroker`](https://github.com/ironcore-dev/brokers/tree/33c67dbe0f3553551f95d9c2e8e4e1483bbcc9a2/machinebroker)
+is the broker for machine pools. When `machinepoollet` in the first cluster sends a new passphrase with
+`UpdateVolume`, `machinebroker` updates the passphrase that the second cluster uses for this volume. It then
+returns the new passphrase in `ListMachines`, like any other machine runtime. The `machinepoollet` of the second
+cluster sees that the passphrase changed, and sends it to its own machine runtime with `UpdateVolume`.
+
+The LUKS header does not change in this flow. Only the provider of the volume changes the LUKS header.
 
 ### Dependency on Ceph
 
